@@ -21,20 +21,62 @@
 - フロントエンド: 素の HTML + JavaScript + CSS（ビルドツール不要）
 - 地図: Leaflet + OpenStreetMap タイル
 
+## 2つの版（同一アプリ・接続方式だけ異なる）
+
+同じ Web アプリを、動かす環境に合わせて 2 つのエントリポイントで用意しています。
+フロントエンド・機能は共通で、違いは MAVLink の接続方式だけです。
+
+| ファイル | 用途 | 接続先 |
+| --- | --- | --- |
+| `backend/main_sitl.py` | ローカル PC で SITL に直結 | `tcp:127.0.0.1:5762` 固定 |
+| `backend/main.py` | BlueOS Extension / 汎用 Docker | 環境変数 `MAV_ENDPOINT`（既定 `udpout:host.docker.internal:14550`）。MAVLink Router 経由の発生源選別に対応 |
+
 ## 前提条件
 
-- Python 3.7 以上
-- SITL（シミュレータ）が `tcp:127.0.0.1:5762` で待ち受けていること
+- Python 3.7 以上（ローカル起動の場合）
+- 対象機体 / SITL が MAVLink を出力していること
 
 ## 起動手順
+
+### A. ローカル SITL（`tcp:127.0.0.1:5762`）
 
 ```bash
 cd backend
 pip install -r requirements.txt
-uvicorn main:app --port 9999 --reload
+uvicorn main_sitl:app --port 9999 --reload
 ```
 
+SITL を `tcp:127.0.0.1:5762` で待ち受けさせてから、ブラウザで <http://127.0.0.1:9999/> を開きます。
+
+### B. 汎用 Docker（任意の環境）
+
+```bash
+# リポジトリ直下（Dockerfile のある drone-web-app/）で
+docker build -t drone-web-app .
+
+# 接続先を MAV_ENDPOINT で指定して起動（例）
+docker run --rm -p 9999:9999 \
+  --add-host host.docker.internal:host-gateway \
+  -e MAV_ENDPOINT=udpout:host.docker.internal:14550 \
+  drone-web-app
+```
+
+`MAV_ENDPOINT` を変えるだけで SITL・実機・Router など任意の接続先に対応できます。
 ブラウザで <http://127.0.0.1:9999/> を開きます。
+
+### C. BlueOS Extension
+
+公開イメージ `tuno68k/drone-web-app:latest`（linux/amd64 + linux/arm64）を、
+BlueOS の Extensions → Create from scratch でインストールします。詳細は
+[21st_Uno_DetailedManual.md](21st_Uno_DetailedManual.md) を参照。
+
+| 項目 | 値 |
+| --- | --- |
+| Identifier | `tuno68k.drone-web-app` |
+| Image | `tuno68k/drone-web-app` / tag `latest` |
+| Permissions | `{"ExposedPorts":{"9999/tcp":{}},"HostConfig":{"PortBindings":{"9999/tcp":[{"HostPort":"9999"}]},"ExtraHosts":["host.docker.internal:host-gateway"]}}` |
+
+起動後、`http://<機体IP>:9999/` を新規ウィンドウで開きます。
 
 ## 使い方
 

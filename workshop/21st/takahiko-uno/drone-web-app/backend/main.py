@@ -1,4 +1,9 @@
-"""ドローン Web 制御アプリ バックエンド (FastAPI + WebSocket + pymavlink)。
+"""ドローン Web 制御アプリ バックエンド BlueOS Extension 版 (FastAPI + WebSocket + pymavlink)。
+
+このファイルは BlueOS Extension / 汎用 Docker 用。接続先は環境変数
+MAV_ENDPOINT で切り替え(既定 `udpout:host.docker.internal:14550`)、
+MAVLink Router 経由の発生源選別に対応する。ローカル PC で SITL に直結
+するだけの版は `main_sitl.py`。
 
 - `/`            : フロントエンドの index.html を返す
 - `/static`      : frontend ディレクトリを配信
