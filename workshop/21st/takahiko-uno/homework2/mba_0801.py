@@ -2,7 +2,7 @@
 """
 全自動フライト + 区間別バッテリー消費量計測スクリプト
 
-WayPointファイルで作成した、上昇、下降、南、西、北、東の四角形ミッションを自動で実行し、
+WayPointファイルで作成した、上昇、下降、西、南、東、北の四角形ミッションを自動で実行し、
 各区間ごとのバッテリー消費量(mAh)を計測する
 ※専用に作成したWayPointファイルが必要。 機体の向きは、常に北向きで飛行するようにしている
 
@@ -23,32 +23,33 @@ WayPointファイルで作成した、上昇、下降、南、西、北、東の
 
 流れ:
   1. 接続、バッテリーセル数の手動入力（3Sデフォルト）
-  2. アーミング可能になるまで待機
+  2. アーミング可能になるまで待機し、ARM前の準備を行う
+     -> バッテリー残量チェック（20%未満なら終了）
+     -> AUTO_OPTIONS（スロットル操作なしの自動離陸）と RTL_ALT（強制RTL時の上昇高度）を設定
+     -> WayPointファイルを機体へ書き込み、書き込めたことを検証
   3. GUIDEDモードでARM
-     -> ARM後、WayPointファイルNo.0行(seq=0)の緯度経度を強制的にホームポイントに設定
+     -> ARM時の機体位置を「離陸地点」として記録（着陸・強制RTLの帰還先）
+     -> WayPointファイルNo.0行(seq=0)の緯度経度を強制的にホームポイントに設定
         （MissionPlannerでの機体の現在位置に関わらず、No.0の緯度経度をホームとする）
         高度はホーム設定時の機体の実測値（GPS絶対高度）を使用する
   4. ARM完了後、コンソールで離陸(ミッション実行)の可否を確認
   5. 許可されたら、まずGUIDEDモードで垂直に10m上昇（低高度での水平移動を避ける安全対策）
      -> その後AUTOモードに切替
-          
-     以下は WayPointファイルの内容に依存する
-     -> 10mで5秒待機
+
+     以下は WayPointファイルの内容に依存する（WayPointは計測区間のみ）
+     -> TAKEOFF（既に10mに上昇済みのため即完了）
+     -> 四角形の角（上昇区間の下端, 10m）へ移動して2秒待機（位置合わせ・計測しない）
      -> 区間1: 上昇 (10m -> 25m)
      -> 区間2: 下降 (25m -> 10m)
-     -> 区間3〜7: 既存の四角形ミッション各辺15m（各脚に開始/終了マーカー）
-     -> 最終脚でホームポイント上空に帰還
-     -> LOITER_UNLIM でホーム上空にてホバリング待機（自動着陸はしない）
-
-  6'. ミッション最終地点（WayPointのホーム上空）に到達したら、GUIDEDモードで
-     実際の離陸地点（ARM時の機体位置）の上空へ移動する
-     （実機では離陸場所とWayPointのホームがずれていることが多いため）
-     -> 低高度での水平移動を避けるため、RETURN_ALTITUDE[m]未満なら先に垂直上昇してから移動
+     -> 区間3〜6: 四角形の各辺（西・南・東・北。各辺に開始/終了マーカー）
+     -> 最終区間の終点（四角形の角）で LOITER_UNLIM（自動着陸はしない）
 
   6. 飛行中、servo9_raw の値変化を監視して区間ごとのバッテリー消費量(mAh)を記録
-     区間が終了するたびに CSV を都度保存（ホーム上空帰還時点でも確実に記録される）
-  7. 全区間（TOTAL_LEGS区間）の計測が完了したら、コンソールで着陸の実行可否を確認
-  8. 確認が取れたら LAND モードに切り替えて着陸、ディスアームを検知して終了
+     区間が終了するたびに CSV を都度保存（途中で強制RTL・中断しても、終わった区間までは残る）
+  7. 全区間（TOTAL_LEGS区間）の計測が完了したら、GUIDEDモードで離陸地点の上空へ移動
+     -> 低高度での水平移動を避けるため、RETURN_ALTITUDE[m]未満なら先に垂直上昇してから移動
+  8. 離陸地点の上空で、コンソールで着陸の実行可否を確認
+  9. 確認が取れたら LAND モードに切り替えて着陸、ディスアームを検知して終了
 """
 
 from dronekit import connect, VehicleMode, LocationGlobal, LocationGlobalRelative, Command
@@ -112,7 +113,7 @@ WAYPOINT_FILE = find_waypoint_file()
 SERVO_CHANNEL = 9           # ※※※空きチャンネルにすること※※※
 PWM_THRESHOLD = 1500        # これを超えたら開始、下回ったら終了
 
-# Square11.waypoints の区間数（上昇・下降・南西北東の4方向 = 6）
+# WayPointファイルの計測区間数（上昇・下降・西南東北の4辺 = 6）
 TOTAL_LEGS = 6
 
 # バッテリー残量がこの値[%]未満になったら強制的にRTLする
@@ -127,11 +128,6 @@ TAKEOFF_ALTITUDE = 10.0   ##### デモ時は低めにする　　実運用では
 # 垂直離陸の完了待ちタイムアウト[秒]
 TAKEOFF_TIMEOUT = 30.0
 
-# 着陸確認前に、ホームポイント上空への到達とみなす水平距離[m]
-HOME_ARRIVAL_RADIUS = 3.0
-# ホーム到達待ちのタイムアウト[秒]（超過しても着陸確認へ進む）
-HOME_ARRIVAL_TIMEOUT = 120.0
-
 # ミッション終了後、離陸地点（ARM時の機体位置）上空へ移動するときの最低高度[m]（離陸地点からの相対高度）
 # 現在高度がこれより低い場合は、その場で垂直に上昇してから水平移動する
 RETURN_ALTITUDE = TAKEOFF_ALTITUDE
@@ -141,7 +137,7 @@ TAKEOFF_POINT_ARRIVAL_RADIUS = 1.5
 TAKEOFF_POINT_TIMEOUT = 120.0
 
 # ==== 電圧ベースの保険RTL設定（残量%が取得できない機体への保険） ====
-# セル数はARM前にオペレーターが手動入力する。空入力（space/Enter）時の既定セル数。
+# セル数はARM前にオペレーターが手動入力する。空入力（Enter）時の既定セル数。
 DEFAULT_CELL_COUNT = 3
 # このセル電圧[V/セル]を下回ったら強制RTL（下限電圧 = 入力セル数 × この値）
 LOW_CELL_VOLTAGE = 3.4
@@ -379,41 +375,6 @@ def get_distance_metres(loc1, loc2):
     return math.sqrt((dlat * dlat) + (dlon * dlon)) * 1.113195e5
 
 
-def wait_until_home(vehicle, state):
-    """
-    機体がホームポイント上空（水平距離 HOME_ARRIVAL_RADIUS[m] 以内）に
-    到達するまで待機する。着陸確認プロンプトを出す前に呼び出す。
-      - 低バッテリー強制RTLが発動した場合は即座に戻る（呼び出し側でRTL処理へ）
-      - ホーム位置が取得できない/タイムアウトの場合は待機を打ち切って戻る
-    """
-    # ホーム位置は HOME_POSITION を直接要求して取得する（ミッション全体のダウンロードは遅いため）
-    if vehicle.home_location is None:
-        request_home_location(vehicle)
-    home = vehicle.home_location
-    if home is None:
-        print("ホーム位置を取得できませんでした。到達判定をスキップして着陸確認へ進みます。")
-        return
-
-    print("ホームポイント上空への到達を待機します...")
-    wait_start = time.time()
-    while True:
-        if state["low_battery_rtl"]:
-            return
-        if time.time() - wait_start > HOME_ARRIVAL_TIMEOUT:
-            print("ホーム到達待ちがタイムアウトしました。着陸確認へ進みます。")
-            return
-        current = vehicle.location.global_frame
-        if current is None or current.lat is None or current.lon is None:
-            time.sleep(1)
-            continue
-        dist = get_distance_metres(current, home)
-        print("  ホームまで %.1f m" % dist)
-        if dist <= HOME_ARRIVAL_RADIUS:
-            print("ホームポイント上空に到達しました。")
-            return
-        time.sleep(1)
-
-
 def send_set_home(vehicle, lat, lon, alt):
     """
     MAV_CMD_DO_SET_HOME を COMMAND_INT で送り、ホームを指定座標に設定する。
@@ -458,9 +419,8 @@ def set_guided_mode(vehicle, timeout=10.0):
 
 def fly_to_takeoff_point(vehicle, state, takeoff_point):
     """
-    ミッション終了後、実際の離陸地点（ARM時の機体位置）の上空へGUIDEDで移動する。
-    実機では離陸場所とWayPointのホーム（＝ミッション最終地点）がずれていることが多いため、
-    着陸確認の前に離陸地点の真上まで戻しておく。
+    全区間の計測後、ミッション最終地点（四角形の角）から実際の離陸地点（ARM時の機体位置）の
+    上空へGUIDEDで移動する。着陸確認の前に離陸地点の真上まで戻しておく。
       - 現在高度が RETURN_ALTITUDE 未満なら、先にその場で垂直上昇（低高度での水平移動を避ける）
       - 低バッテリー強制RTLが発動した場合は即座に戻る（呼び出し側でRTL処理へ）
       - タイムアウトした場合は、その場で（GUIDEDのままホバリング）着陸確認へ進む
@@ -604,8 +564,9 @@ def read_mission_from_waypoints(path):
     WayPointファイル(QGC WPL 110形式)を読み、DroneKitのCommandリストに変換する。
     各行はタブ区切りで
       seq current frame command p1 p2 p3 p4 lat(x) lon(y) alt(z) autocontinue
-    の12列。1行目はヘッダ("QGC WPL 110")。seq=0行(ホーム)も含めて読み込む
-    （アップロード時に機体側がseqを振り直し、seq0はホームとして扱われる）。
+    の12列。1行目はヘッダ("QGC WPL 110")。seq=0行(ホーム)も含めて読み込む。
+    ファイルのseq列は使わず、書き込み時(_upload_commands_once)に行の順番でseqを振り直す。
+    機体側ではseq0はホームとして扱われる。
     """
     missionlist = []
     with open(path, "r", encoding="utf-8") as f:
@@ -693,7 +654,7 @@ def _upload_commands_once(vehicle, missionlist, timeout, first_req_wait=5.0, dup
         now = time.time()
         if now - st["sent_at"].get(msg.seq, 0) < dup_window:
             return  # 直前に同じ項目を送ったばかり → 重複要求
-        # MISSION_ITEM(float32)だと緯度経度が最大0.5m程度ずれるため、
+        # MISSION_ITEM(float32)だと緯度経度が最大0.7m程度ずれるため、
         # Mission Planner と同じ MISSION_ITEM_INT（1e-7度単位の整数）で送る
         c = missionlist[msg.seq]
         m.mav.mission_item_int_send(
@@ -748,7 +709,7 @@ def _upload_commands_once(vehicle, missionlist, timeout, first_req_wait=5.0, dup
 def upload_mission(vehicle, path):
     """
     WayPointファイルを機体に書き込む（Mission Planner の「書き込み(Write)」相当）。
-    既存ミッションを消去してからファイルの内容をアップロードする。
+    ファイルの内容で機体の既存ミッションを丸ごと置き換える（MISSION_COUNT から書き込み直す）。
     ARM前・離陸前に呼び出すこと（AUTO切替時の 'init failed' を根本的に防ぐ）。
     """
     missionlist = read_mission_from_waypoints(path)
@@ -781,8 +742,8 @@ def verify_mission_loaded(vehicle):
         raise ValueError(
             "機体にミッションが書き込まれていません（コマンド数=%d）。\n"
             "  AUTOモードへ切り替えられないため中止します。\n"
-            "  Mission Planner等で WayPoint を機体に『書き込み』済みか、\n"
-            "  接続先(%s)が書き込んだ機体と同一か確認してください。" % (count, CONNECTION_STRING))
+            "  WayPointファイルの内容と、接続先(%s)が目的の機体か確認してください。"
+            % (count, CONNECTION_STRING))
     return count
 
 
@@ -847,7 +808,7 @@ def render_takeoff_prompt():
     """離陸確認プロンプトを目立つバナーで表示する。"""
     draw_banner(
         [("  ▶▶▶ 離陸してミッション（計測）を実行しますか？  ◀◀◀  ", "head"),
-         ("      space または Enter = 実行 ／ 他の文字 + Enter = キャンセル  ", "sub")],
+         ("      Enter = 実行 ／ 他の文字 + Enter = キャンセル  ", "sub")],
         term_title="!!! 離陸確認待ち !!!",
     )
 
@@ -856,7 +817,7 @@ def render_landing_prompt():
     """着陸確認プロンプトを目立つバナーで表示する。"""
     draw_banner(
         [("  ▶▶▶ 着陸を実行しますか？  ◀◀◀  ", "head"),
-         ("      space または Enter = 着陸 ／ 他の文字 + Enter = 保留  ", "sub")],
+         ("      Enter = 着陸 ／ 他の文字 + Enter = 保留  ", "sub")],
         term_title="!!! 着陸確認待ち !!!",
     )
 
@@ -941,7 +902,7 @@ def main():
         "last_pwm": None,
         "all_legs_done": False,
         "low_battery_rtl": False,
-        "low_voltage_threshold": None,   # 起動時に自動判定する電圧下限[V]（Noneなら電圧保護は無効）
+        "low_voltage_threshold": None,   # 起動時に入力したセル数から算出する電圧下限[V]（Noneなら電圧保護は無効）
         "low_voltage_since": None,       # 電圧が下限を連続で下回り始めた時刻
         "takeoff_point": None,           # 実際の離陸地点（ARM時の機体位置）。強制RTLの帰還先
     }
@@ -973,7 +934,7 @@ def main():
             if battery["remaining"] is not None and battery["remaining"] < LOW_BATTERY_THRESHOLD:
                 trigger_reason = "残量 %d%%（%d%%未満）" % (battery["remaining"], LOW_BATTERY_THRESHOLD)
 
-            # (2) 保険: 電圧ベース（起動時に自動判定した下限）。負荷サグ誤発動を避けるため継続時間で判定
+            # (2) 保険: 電圧ベース（起動時に入力したセル数から算出した下限）。負荷サグ誤発動を避けるため継続時間で判定
             elif state["low_voltage_threshold"] is not None and battery["voltage"] is not None:
                 if battery["voltage"] < state["low_voltage_threshold"]:
                     if state["low_voltage_since"] is None:
@@ -1053,7 +1014,7 @@ def main():
                 "end_temp_c": end_temp_c,
             })
 
-            # 区間が終わるたびに都度保存（ホーム上空帰還時点でも確実にファイルに残る）
+            # 区間が終わるたびに都度保存（途中で強制RTL・中断しても、終わった区間までは確実にファイルに残る）
             save_csv(results)
 
             if state["leg_number"] >= TOTAL_LEGS:
@@ -1066,9 +1027,9 @@ def main():
 
     # ---- ARM前にバッテリーのセル数を手動入力（電圧ベース保護の下限[V]算出に使用） ----
     # 機体（セル数）が固定できないため、オペレーターが 1〜5 の数字でセル数を指定する。
-    # spaceまたはEnter（空入力）はデフォルト 3S とする。
+    # Enter（空入力）はデフォルト 3S とする。
     while True:
-        raw = input("バッテリーのセル数(S)を入力してください [1-5]（space/Enterで既定 %dS）: " % DEFAULT_CELL_COUNT)
+        raw = input("バッテリーのセル数(S)を入力してください [1-5]（Enterで既定 %dS）: " % DEFAULT_CELL_COUNT)
         text = raw.strip()
         if text == "":
             cell_count = DEFAULT_CELL_COUNT
@@ -1076,7 +1037,7 @@ def main():
         if text.isdigit() and 1 <= int(text) <= 5:
             cell_count = int(text)
             break
-        print("1〜5 の数字、またはspace/Enter（既定 %dS）で入力してください。" % DEFAULT_CELL_COUNT)
+        print("1〜5 の数字、またはEnter（既定 %dS）で入力してください。" % DEFAULT_CELL_COUNT)
 
     state["low_voltage_threshold"] = cell_count * LOW_CELL_VOLTAGE
     print("セル数=%dS で設定しました。電圧下限=%.2fV（%.2fV/セル×%dS）で保護します。" % (
@@ -1131,7 +1092,7 @@ def main():
         set_home_location(vehicle, home_lat, home_lon)
 
         # ---- 離陸confirmationを求める ----
-        # ARM完了後は1秒間隔でビープ音を鳴らしつつ y/n 入力を待つ。
+        # ARM完了後は1秒間隔でビープ音を鳴らしつつ入力を待つ（Enter = 実行、他の文字 + Enter = キャンセル）。
         # 入力を待っている間にディスアーム状態に変化した場合は、その場で終了する。
         print("\nARMが完了しました（プロペラは低速回転中の可能性があります）。")
         # 見逃し防止: 目立つバナーで確認を促す（定期再表示は行わない）。
@@ -1141,7 +1102,7 @@ def main():
         takeoff_confirmed = None
         last_beep = 0.0
         while takeoff_confirmed is None:
-            # y/n 入力前にディスアーム状態へ変化したら終了
+            # 入力前にディスアーム状態へ変化したら終了
             if not vehicle.armed:
                 clear_terminal_title()
                 print("\nディスアーム状態を検知しました。処理を終了します。")
@@ -1169,7 +1130,7 @@ def main():
             update_wait_counter(now - prompt_start)
 
             # 標準入力を非ブロッキングで確認（0.1秒待ち）
-            # space または Enter（空入力）= 実行(yes)、それ以外 = キャンセル(no)
+            # Enter（空入力）= 実行(yes)、それ以外 = キャンセル(no)
             ready, _, _ = select.select([sys.stdin], [], [], 0.1)
             if ready:
                 answer = sys.stdin.readline().strip()
@@ -1208,15 +1169,13 @@ def main():
             vehicle.close()
             return
 
-        # ---- ホームポイント上空への到達を待機 ----
-        print("\n機体はホームポイントへ移動します。")
-        wait_until_home(vehicle, state)
-
-        # ---- 実際の離陸地点の上空へ移動（WayPointのホームとずれている場合に備える） ----
+        # ---- 実際の離陸地点の上空へ移動 ----
+        # WayPointは計測区間（上昇・下降・四辺）のみで、最終区間の終点（四角形の角）で終わる。
+        # 全区間の計測が終わったら、そこから離陸地点の上空へGUIDEDで移動する。
         if not state["low_battery_rtl"]:
             fly_to_takeoff_point(vehicle, state, takeoff_point)
 
-        # ホーム到達待ち・離陸地点への移動中に低バッテリー強制RTLが発動した場合の処理
+        # 離陸地点への移動中に低バッテリー強制RTLが発動した場合の処理
         if state["low_battery_rtl"]:
             print("バッテリー低下によりRTL中です。着陸・ディスアームを待機します。")
             while vehicle.armed:
@@ -1259,12 +1218,12 @@ def main():
             ready, _, _ = select.select([sys.stdin], [], [], 0.5)
             if not ready:
                 continue
-            # space または Enter（空入力）= 着陸(yes)、それ以外 = 保留(no)
+            # Enter（空入力）= 着陸(yes)、それ以外 = 保留(no)
             answer = sys.stdin.readline().strip()
             if answer == "":
                 break
             else:
-                print("\n着陸を保留しています。着陸するときは space または Enter を入力してください。")
+                print("\n着陸を保留しています。着陸するときは Enter を入力してください。")
                 render_landing_prompt()
                 update_wait_counter(now - prompt_start)
 
